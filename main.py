@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException, Path
+from fastapi import Depends, FastAPI, HTTPException, Path, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from chat_history_db import ChatHistoryDatabaseManager
+from chat_history_router import get_current_user_id, router as chat_history_router
+from chat_history_service import ChatHistoryService
 from database import DatabaseManager, SessionStore
+from error_utils import format_exception_response, sanitize_db_error_message
 from llm_agent import TextToSQLAgent, create_llm_client
 from models import (
     ChatRequest,
@@ -52,6 +59,9 @@ class AppContainer:
             llm_client=self.llm_client,
             settings=cfg,
         )
+        # Isolated local chat_history_db engine & service (strictly separate from production DB)
+        self.chat_history_db = ChatHistoryDatabaseManager(cfg)
+        self.chat_history_service = ChatHistoryService(self.chat_history_db)
 
 
 container: Optional[AppContainer] = None
@@ -68,6 +78,7 @@ async def lifespan(app: FastAPI):
     global container
     logger.info("Starting Dynamic Text-to-SQL Chatbot API...")
     container = AppContainer(settings)
+    app.state.container = container
 
     try:
         await container.schema_inspector.refresh_schema()
@@ -77,11 +88,21 @@ async def lifespan(app: FastAPI):
             exc,
         )
 
+    try:
+        await asyncio.to_thread(container.chat_history_db.run_migrations)
+    except Exception as exc:
+        logger.warning(
+            "Local chat_history_db migration check failed (existing chatbot remains operational): %s",
+            exc,
+        )
+
     yield
 
     logger.info("Shutting down Dynamic Text-to-SQL Chatbot API...")
     await container.llm_client.close()
     container.db_manager.dispose()
+    container.chat_history_db.dispose()
+    app.state.container = None
     container = None
 
 
@@ -100,34 +121,121 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(chat_history_router)
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+    msg = str(exc.detail) if exc.detail else "Request failed."
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": True,
+            "status_code": exc.status_code,
+            "error_type": "http_error",
+            "message": msg,
+            "detail": msg,
+        },
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    _request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    fields = []
+    messages = []
+    for err in exc.errors():
+        loc = ".".join(str(x) for x in err.get("loc", []) if x != "body")
+        err_msg = str(err.get("msg", "Invalid value"))
+        fields.append({"field": loc or "request", "message": err_msg})
+        messages.append(f"{loc}: {err_msg}" if loc else err_msg)
+    summary = "Invalid request: " + "; ".join(messages) if messages else "Invalid request payload."
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": True,
+            "status_code": 422,
+            "error_type": "validation_error",
+            "message": summary,
+            "detail": summary,
+            "fields": fields,
+        },
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled server exception: %s", exc)
+    status_code, body = format_exception_response(exc)
+    return JSONResponse(status_code=status_code, content=body)
+
 
 @app.post("/chat", response_model=ChatResponse, tags=["Chat"])
-async def chat_endpoint(payload: ChatRequest) -> ChatResponse:
+async def chat_endpoint(
+    payload: ChatRequest,
+    user_id: str = Depends(get_current_user_id),
+) -> ChatResponse:
     """Run the multi-step agentic Text-to-SQL pipeline for a user question."""
     ctx = get_container()
+
+    # Safely persist user question to isolated local chat_history_db without altering AI flow
+    history_ready = False
+    user_msg_id: Optional[str] = None
+    try:
+        await ctx.chat_history_service.ensure_conversation(
+            conversation_id=payload.session_id,
+            user_id=user_id,
+            first_question=None,
+        )
+        _, u_msg = await ctx.chat_history_service.append_message(
+            chat_id=payload.session_id,
+            user_id=user_id,
+            role="user",
+            content=payload.question,
+            auto_title_from_first_user_msg=False,
+        )
+        user_msg_id = u_msg.id
+        history_ready = True
+    except Exception as hist_exc:
+        logger.warning("Chat history user-message persistence skipped: %s", hist_exc)
+
     try:
         state = await ctx.agent.run(
             session_id=payload.session_id,
             question=payload.question,
         )
-    except httpx.HTTPError as exc:
-        logger.error("LLM request failed: %s", exc)
-        raise HTTPException(
-            status_code=503,
-            detail=f"LLM service error: {exc}",
-        ) from exc
-    except SQLAlchemyError as exc:
-        logger.error("Database connection/schema error: %s", exc)
-        raise HTTPException(
-            status_code=503,
-            detail=f"Database error: {exc}",
-        ) from exc
     except Exception as exc:
-        logger.exception("Unexpected error in /chat pipeline")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Internal pipeline error: {exc}",
-        ) from exc
+        if history_ready and user_msg_id:
+            try:
+                await ctx.chat_history_service.delete_message(
+                    message_id=user_msg_id, user_id=user_id
+                )
+            except Exception:
+                pass
+        logger.error("Error in /chat pipeline: %s", exc)
+        status_code, body = format_exception_response(exc)
+        return JSONResponse(status_code=status_code, content=body)  # type: ignore[return-value]
+
+    if history_ready:
+        try:
+            await ctx.chat_history_service.append_message(
+                chat_id=payload.session_id,
+                user_id=user_id,
+                role="assistant",
+                content=state.answer,
+                auto_title_from_first_user_msg=False,
+            )
+            await ctx.chat_history_service.auto_generate_title(
+                chat_id=payload.session_id,
+                user_id=user_id,
+                question=payload.question,
+                answer=state.answer,
+                llm_client=ctx.llm_client,
+                model=ctx.settings.effective_chat_model,
+            )
+        except Exception as hist_exc:
+            logger.warning("Chat history assistant-message persistence skipped: %s", hist_exc)
 
     return ChatResponse(
         session_id=state.session_id,
@@ -149,7 +257,7 @@ async def refresh_schema_endpoint() -> RefreshSchemaResponse:
         logger.error("Schema refresh failed: %s", exc)
         raise HTTPException(
             status_code=503,
-            detail=f"Failed to introspect database schema: {exc}",
+            detail=sanitize_db_error_message(exc),
         ) from exc
 
     return RefreshSchemaResponse(

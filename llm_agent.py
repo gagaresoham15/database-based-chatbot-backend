@@ -14,6 +14,7 @@ import sqlparse
 from sqlparse import tokens as T
 
 from database import DatabaseManager, SessionStore
+from error_utils import sanitize_db_error_message
 from models import (
     ConversationTurn,
     PipelineState,
@@ -573,17 +574,27 @@ class TextToSQLAgent:
         state.current_step = PipelineStep.RESOLVE_CONTEXT
         history_text = self._format_history_for_prompt(history)
 
+        bot_name = self.settings.bot_name
+        bot_developer = self.settings.bot_developer
         system_prompt = (
-            "You are a conversation context resolver for a database AI assistant.\n"
+            f"You are a conversation context resolver for {bot_name}, a database AI assistant developed by {bot_developer}.\n"
             "Analyze the user's latest message together with the conversation history.\n"
             "Return ONLY a JSON object with keys:\n"
             '  - "intent": "database_query" OR "conversational"\n'
             '  - "resolved_question": standalone, unambiguous version of the user\'s question '
             "with all pronouns ('its', 'those', 'that', 'tyachi', 'te') replaced using entities/filters from prior turns.\n"
-            '  - "direct_reply": only when intent is "conversational" (greetings, thanks, or asking what you can do), '
+            '  - "direct_reply": only when intent is "conversational" (greetings, thanks, identity/developer questions, or asking what you can do), '
             "write a polite reply in the EXACT same language/style as the user (English, Marathi, or Romanized Marathi/Hinglish); otherwise null.\n\n"
-            "Rules:\n"
-            "- Classify as 'conversational' ONLY for pure greetings, farewells, thanks, or meta-questions about the bot.\n"
+            "Bot Identity Rules (STRICT):\n"
+            f"- Your name is {bot_name}.\n"
+            f"- If the user asks who developed/created/built you (e.g. 'who developed you', 'who develop you', 'tula koni banavale ahe'), "
+            f"always state clearly that you are developed by {bot_developer} (e.g. 'I am developed by {bot_developer}.' in English, "
+            f"or 'Mala {bot_developer} ne banavale aahe.' / 'मला {bot_developer} ने बनवले आहे.' matching the user's language/script). "
+            "NEVER say you were created by Google, Gemini, OpenAI, or any other company.\n"
+            f"- If the user asks your name or who you are (e.g. 'what is your name', 'tuze naav kay ahe'), "
+            f"reply that your name is {bot_name}, an AI database assistant developed by {bot_developer}.\n\n"
+            "Classification Rules:\n"
+            "- Classify as 'conversational' ONLY for pure greetings, farewells, thanks, or meta-questions about the bot (name, developer, capabilities).\n"
             "- Any question asking for data, counts, records, status, details, or follow-ups MUST be 'database_query'.\n"
             "- Keep all entity names, codes, numbers, and keywords intact in resolved_question."
         )
@@ -751,7 +762,8 @@ class TextToSQLAgent:
             if state.record_count > 0:
                 state.answer = f"Found {state.record_count} matching record(s)."
             elif state.last_error:
-                state.answer = f"Unable to complete the query: {state.last_error}"
+                clean_err = sanitize_db_error_message(Exception(state.last_error))
+                state.answer = f"Unable to complete your request: {clean_err}"
             else:
                 state.answer = "No matching records were found for your query."
 

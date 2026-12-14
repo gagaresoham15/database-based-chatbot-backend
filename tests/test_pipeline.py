@@ -293,6 +293,13 @@ class TestAgenticPipelineAndAPI(unittest.TestCase):
             )
             inst.llm_client.close = AsyncMock()
             inst.session_store.clear_session = AsyncMock(return_value=2)
+            inst.chat_history_db.run_migrations = MagicMock()
+            inst.chat_history_db.dispose = MagicMock()
+            inst.chat_history_service.ensure_conversation = AsyncMock()
+            inst.chat_history_service.append_message = AsyncMock(
+                return_value=(MagicMock(), MagicMock())
+            )
+            inst.chat_history_service.auto_generate_title = AsyncMock()
 
             mock_state = MagicMock()
             mock_state.session_id = "demo"
@@ -362,6 +369,54 @@ class TestAgenticPipelineAndAPI(unittest.TestCase):
             GeminiClient._extract_text(sample_resp),
             "SELECT COUNT(*) AS total FROM batch_product",
         )
+
+    def test_clean_error_responses(self) -> None:
+        import httpx
+        from sqlalchemy.exc import OperationalError
+        import main
+
+        with patch("main.AppContainer") as MockContainer:
+            inst = MockContainer.return_value
+            inst.settings = Settings()
+            inst.schema_inspector.cached_schema = None
+            inst.schema_inspector.refresh_schema = AsyncMock(
+                side_effect=OperationalError("stmt", {}, Exception("1045 Access denied"))
+            )
+            inst.db_manager.dispose = MagicMock()
+            inst.llm_client.close = AsyncMock()
+            inst.chat_history_db.run_migrations = MagicMock()
+            inst.chat_history_db.dispose = MagicMock()
+            inst.chat_history_service.ensure_conversation = AsyncMock()
+            inst.chat_history_service.append_message = AsyncMock(
+                return_value=(MagicMock(), MagicMock(id="u1"))
+            )
+            inst.chat_history_service.delete_message = AsyncMock()
+
+            with TestClient(main.app, raise_server_exceptions=False) as client:
+                # 1. Validation error (422) returns clean message
+                r422 = client.post("/chat", json={"session_id": "s1", "question": "   "})
+                self.assertEqual(r422.status_code, 422)
+                self.assertTrue(r422.json()["error"])
+                self.assertEqual(r422.json()["error_type"], "validation_error")
+
+                # 2. LLM timeout (504) returns clean message without raw URLs/stack trace
+                inst.agent.run = AsyncMock(side_effect=httpx.ReadTimeout("timed out"))
+                r504 = client.post("/chat", json={"session_id": "s1", "question": "Count rows"})
+                self.assertEqual(r504.status_code, 504)
+                self.assertEqual(r504.json()["error_type"], "llm_timeout")
+                self.assertNotIn("sqlalche.me", r504.json()["message"])
+
+                # 3. DB error (503) hides raw PyMySQL/SQLAlchemy boilerplate
+                inst.agent.run = AsyncMock(
+                    side_effect=OperationalError(
+                        "SELECT 1", {}, Exception("(1045, \"Access denied for user 'secret'@'host'\")")
+                    )
+                )
+                r503 = client.post("/chat", json={"session_id": "s1", "question": "Count rows"})
+                self.assertEqual(r503.status_code, 503)
+                self.assertEqual(r503.json()["error_type"], "database_error")
+                self.assertNotIn("secret", r503.json()["message"])
+                self.assertIn("Database authentication failed", r503.json()["message"])
 
 
 if __name__ == "__main__":

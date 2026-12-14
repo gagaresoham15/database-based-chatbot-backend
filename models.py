@@ -64,6 +64,21 @@ class Settings(BaseSettings):
     app_port: int = 8000
     log_level: str = "INFO"
 
+    # Bot identity settings
+    bot_name: str = "GeerAI"
+    bot_developer: str = "Geersoft IT Solution"
+
+    # Isolated Chat History MySQL Database settings (separate from production DB)
+    chat_history_db_host: str = "localhost"
+    chat_history_db_port: int = 3306
+    chat_history_db_name: str = "chat_history_db"
+    chat_history_db_user: str = "chat_history_user"
+    chat_history_db_password: str = ""
+    chat_history_database_url: Optional[str] = None
+    chat_history_db_pool_size: int = 5
+    chat_history_db_max_overflow: int = 10
+    chat_history_db_pool_recycle: int = 1800
+
     @property
     def sqlalchemy_database_uri(self) -> str:
         """Build the SQLAlchemy PyMySQL connection URI."""
@@ -74,6 +89,19 @@ class Settings(BaseSettings):
         return (
             f"mysql+pymysql://{user_enc}:{pass_enc}@"
             f"{self.db_host}:{self.db_port}/{self.db_name}?charset=utf8mb4"
+        )
+
+    @property
+    def chat_history_database_uri(self) -> str:
+        """Build the isolated SQLAlchemy PyMySQL connection URI for chat_history_db."""
+        if self.chat_history_database_url and self.chat_history_database_url.strip():
+            return self.chat_history_database_url.strip()
+        user_enc = quote_plus(self.chat_history_db_user)
+        pass_enc = quote_plus(self.chat_history_db_password)
+        return (
+            f"mysql+pymysql://{user_enc}:{pass_enc}@"
+            f"{self.chat_history_db_host}:{self.chat_history_db_port}/"
+            f"{self.chat_history_db_name}?charset=utf8mb4"
         )
 
     @property
