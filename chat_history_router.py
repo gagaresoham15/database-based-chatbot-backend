@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Optional
 
@@ -193,16 +194,22 @@ async def post_chat_message(
         auto_title_from_first_user_msg=False,
     )
 
-    titled_conv = await service.auto_generate_title(
-        chat_id=chat_id,
-        user_id=user_id,
-        question=payload.content,
-        answer=state.answer,
-        llm_client=getattr(ctx, "llm_client", None),
-        model=ctx.settings.effective_chat_model if hasattr(ctx, "settings") else None,
-    )
-    if titled_conv is not None:
-        updated_conv = titled_conv
+    try:
+        titled_conv = await asyncio.wait_for(
+            service.auto_generate_title(
+                chat_id=chat_id,
+                user_id=user_id,
+                question=payload.content,
+                answer=state.answer,
+                llm_client=getattr(ctx, "llm_client", None),
+                model=ctx.settings.effective_chat_model if hasattr(ctx, "settings") else None,
+            ),
+            timeout=6.0,
+        )
+        if titled_conv is not None:
+            updated_conv = titled_conv
+    except asyncio.TimeoutError:
+        logger.debug("Title generation timed out for chat '%s'; keeping current title.", chat_id)
 
     return PostMessageResponse(
         conversation=updated_conv,

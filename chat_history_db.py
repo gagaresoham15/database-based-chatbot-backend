@@ -81,6 +81,15 @@ class ChatHistoryDatabaseManager:
         finally:
             session.close()
 
+    @contextmanager
+    def read_session_scope(self) -> Iterator[Session]:
+        """Provide a fast read-only session scope without commit overhead on GET endpoints."""
+        session = self.SessionLocal()
+        try:
+            yield session
+        finally:
+            session.close()
+
     def run_migrations(self) -> None:
         """
         Safely create chat_history_db tables and record schema version.

@@ -109,7 +109,11 @@ def _serialize_conversation(conv: Conversation, now_ist: Optional[datetime] = No
     )
 
 
-def _serialize_message(msg: Message) -> MessageItem:
+def _serialize_message(
+    msg: Message,
+    edits_override: Optional[List[MessageEditHistory]] = None,
+) -> MessageItem:
+    raw_edits = edits_override if edits_override is not None else msg.edit_history
     edits = [
         MessageEditHistoryItem(
             id=e.id,
@@ -117,7 +121,7 @@ def _serialize_message(msg: Message) -> MessageItem:
             previous_content=e.previous_content,
             edited_at=to_ist_iso(e.edited_at) or "",
         )
-        for e in sorted(msg.edit_history, key=lambda x: x.edited_at)
+        for e in sorted(raw_edits, key=lambda x: x.edited_at)
     ]
     return MessageItem(
         id=msg.id,
@@ -233,11 +237,86 @@ class ChatHistoryService:
 
         return await asyncio.to_thread(_run)
 
+    def _record_user_turn_fast_sync(
+        self,
+        conversation_id: str,
+        user_id: str,
+        content: str,
+    ) -> Tuple[ConversationItem, MessageItem]:
+        """Ensure conversation exists and insert user message in a single DB transaction."""
+        now = utc_now_ms_naive()
+        with self.db.session_scope() as session:
+            conv = session.execute(
+                select(Conversation).where(Conversation.id == conversation_id)
+            ).scalar_one_or_none()
+
+            if conv is None:
+                conv = Conversation(
+                    id=conversation_id,
+                    user_id=user_id,
+                    title="New Chat",
+                    created_at=now,
+                    updated_at=now,
+                    deleted_at=None,
+                )
+                session.add(conv)
+                msg_created = now
+            else:
+                if conv.deleted_at is not None:
+                    raise KeyError(f"Conversation '{conversation_id}' has been deleted.")
+                if conv.user_id != user_id:
+                    raise PermissionError(
+                        f"Conversation '{conversation_id}' belongs to another user."
+                    )
+                last_created = session.execute(
+                    select(func.max(Message.created_at)).where(
+                        Message.conversation_id == conversation_id
+                    )
+                ).scalar_one()
+                msg_created = now
+                if last_created is not None and msg_created <= last_created:
+                    msg_created = last_created + timedelta(milliseconds=1)
+
+            msg = Message(
+                id=new_uuid(),
+                conversation_id=conversation_id,
+                role="user",
+                content=content,
+                created_at=msg_created,
+                updated_at=msg_created,
+                deleted_at=None,
+                is_edited=False,
+            )
+            conv.updated_at = msg_created
+            session.add(msg)
+            session.flush()
+            msg_item = MessageItem(
+                id=msg.id,
+                conversation_id=msg.conversation_id,
+                role="user",
+                content=msg.content,
+                created_at=to_ist_iso(msg.created_at) or "",
+                updated_at=to_ist_iso(msg.updated_at) or "",
+                is_edited=False,
+                edit_history=[],
+            )
+            return _serialize_conversation(conv), msg_item
+
+    async def record_user_turn_fast(
+        self,
+        conversation_id: str,
+        user_id: str,
+        content: str,
+    ) -> Tuple[ConversationItem, MessageItem]:
+        return await asyncio.to_thread(
+            self._record_user_turn_fast_sync, conversation_id, user_id, content
+        )
+
     def _list_conversations_sync(
         self, user_id: str, page: int, page_size: int
     ) -> ConversationListResponse:
         now_ist = datetime.now(IST_TZ)
-        with self.db.session_scope() as session:
+        with self.db.read_session_scope() as session:
             base_filter = and_(
                 Conversation.user_id == user_id,
                 Conversation.deleted_at.is_(None),
@@ -289,37 +368,59 @@ class ChatHistoryService:
             )
         ).scalar_one_or_none()
 
+    def _fetch_messages_page(
+        self, session: Session, chat_id: str, page: int, page_size: int
+    ) -> Tuple[List[MessageItem], int, int]:
+        msg_filter = and_(
+            Message.conversation_id == chat_id,
+            Message.deleted_at.is_(None),
+        )
+        total = int(
+            session.execute(
+                select(func.count(Message.id)).where(msg_filter)
+            ).scalar_one()
+        )
+        offset = (page - 1) * page_size
+        msgs = session.execute(
+            select(Message)
+            .where(msg_filter)
+            .order_by(Message.created_at.asc(), Message.id.asc())
+            .offset(offset)
+            .limit(page_size)
+        ).scalars().all()
+
+        edited_ids = [m.id for m in msgs if m.is_edited]
+        edits_by_msg: Dict[str, List[MessageEditHistory]] = {}
+        if edited_ids:
+            edit_rows = session.execute(
+                select(MessageEditHistory)
+                .where(MessageEditHistory.message_id.in_(edited_ids))
+                .order_by(MessageEditHistory.edited_at.asc())
+            ).scalars().all()
+            for er in edit_rows:
+                edits_by_msg.setdefault(er.message_id, []).append(er)
+
+        items = [
+            _serialize_message(m, edits_override=edits_by_msg.get(m.id, []))
+            for m in msgs
+        ]
+        total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 0
+        return items, total, total_pages
+
     def _get_conversation_detail_sync(
         self, chat_id: str, user_id: str, page: int, page_size: int
     ) -> Optional[ConversationDetailResponse]:
-        with self.db.session_scope() as session:
+        with self.db.read_session_scope() as session:
             conv = self._get_active_conversation(session, chat_id, user_id)
             if conv is None:
                 return None
 
-            msg_filter = and_(
-                Message.conversation_id == chat_id,
-                Message.deleted_at.is_(None),
+            items, total, total_pages = self._fetch_messages_page(
+                session, chat_id, page, page_size
             )
-            total = int(
-                session.execute(
-                    select(func.count(Message.id)).where(msg_filter)
-                ).scalar_one()
-            )
-            offset = (page - 1) * page_size
-            msgs = session.execute(
-                select(Message)
-                .options(selectinload(Message.edit_history))
-                .where(msg_filter)
-                .order_by(Message.created_at.asc(), Message.id.asc())
-                .offset(offset)
-                .limit(page_size)
-            ).scalars().all()
-
-            total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 0
             return ConversationDetailResponse(
                 conversation=_serialize_conversation(conv),
-                messages=[_serialize_message(m) for m in msgs],
+                messages=items,
                 total_messages=total,
                 page=page,
                 page_size=page_size,
@@ -354,7 +455,7 @@ class ChatHistoryService:
         )
 
     def _get_conversation_title_sync(self, chat_id: str, user_id: str) -> Optional[str]:
-        with self.db.session_scope() as session:
+        with self.db.read_session_scope() as session:
             conv = self._get_active_conversation(session, chat_id, user_id)
             return conv.title if conv is not None else None
 
@@ -548,34 +649,17 @@ class ChatHistoryService:
     def _list_messages_sync(
         self, chat_id: str, user_id: str, page: int, page_size: int
     ) -> Optional[MessageListResponse]:
-        with self.db.session_scope() as session:
+        with self.db.read_session_scope() as session:
             conv = self._get_active_conversation(session, chat_id, user_id)
             if conv is None:
                 return None
 
-            msg_filter = and_(
-                Message.conversation_id == chat_id,
-                Message.deleted_at.is_(None),
+            items, total, total_pages = self._fetch_messages_page(
+                session, chat_id, page, page_size
             )
-            total = int(
-                session.execute(
-                    select(func.count(Message.id)).where(msg_filter)
-                ).scalar_one()
-            )
-            offset = (page - 1) * page_size
-            msgs = session.execute(
-                select(Message)
-                .options(selectinload(Message.edit_history))
-                .where(msg_filter)
-                .order_by(Message.created_at.asc(), Message.id.asc())
-                .offset(offset)
-                .limit(page_size)
-            ).scalars().all()
-
-            total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 0
             return MessageListResponse(
                 conversation=_serialize_conversation(conv),
-                items=[_serialize_message(m) for m in msgs],
+                items=items,
                 total=total,
                 page=page,
                 page_size=page_size,
@@ -735,7 +819,7 @@ class ChatHistoryService:
         pattern = f"%{q_clean}%"
         now_ist = datetime.now(IST_TZ)
 
-        with self.db.session_scope() as session:
+        with self.db.read_session_scope() as session:
             # Find conversations where title matches OR any active message content matches
             matching_msg_subq = (
                 select(Message.conversation_id)

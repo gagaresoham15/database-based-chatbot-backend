@@ -296,6 +296,9 @@ class TestAgenticPipelineAndAPI(unittest.TestCase):
             inst.chat_history_db.run_migrations = MagicMock()
             inst.chat_history_db.dispose = MagicMock()
             inst.chat_history_service.ensure_conversation = AsyncMock()
+            inst.chat_history_service.record_user_turn_fast = AsyncMock(
+                return_value=(MagicMock(), MagicMock(id="u1"))
+            )
             inst.chat_history_service.append_message = AsyncMock(
                 return_value=(MagicMock(), MagicMock())
             )
@@ -387,6 +390,9 @@ class TestAgenticPipelineAndAPI(unittest.TestCase):
             inst.chat_history_db.run_migrations = MagicMock()
             inst.chat_history_db.dispose = MagicMock()
             inst.chat_history_service.ensure_conversation = AsyncMock()
+            inst.chat_history_service.record_user_turn_fast = AsyncMock(
+                return_value=(MagicMock(), MagicMock(id="u1"))
+            )
             inst.chat_history_service.append_message = AsyncMock(
                 return_value=(MagicMock(), MagicMock(id="u1"))
             )
@@ -417,6 +423,27 @@ class TestAgenticPipelineAndAPI(unittest.TestCase):
                 self.assertEqual(r503.json()["error_type"], "database_error")
                 self.assertNotIn("secret", r503.json()["message"])
                 self.assertIn("Database authentication failed", r503.json()["message"])
+
+    def test_step_a_skip_heuristics(self) -> None:
+        from models import ConversationTurn
+
+        self.assertTrue(TextToSQLAgent._can_skip_context_resolution("Show top 5 chemical products", []))
+        self.assertFalse(TextToSQLAgent._can_skip_context_resolution("What is its purity?", []))
+        self.assertFalse(TextToSQLAgent._can_skip_context_resolution("who developed you", []))
+        self.assertFalse(TextToSQLAgent._can_skip_context_resolution("tula koni banavale ahe", []))
+        self.assertFalse(TextToSQLAgent._can_skip_context_resolution("what is your name", []))
+        self.assertFalse(TextToSQLAgent._can_skip_context_resolution("hii", []))
+
+        turn = ConversationTurn(
+            session_id="s",
+            question="Show batches",
+            resolved_question="Show batches",
+            generated_sql="SELECT 1",
+            answer="ok",
+            record_count=1,
+            created_at=datetime.now(timezone.utc),
+        )
+        self.assertFalse(TextToSQLAgent._can_skip_context_resolution("Show top 5 chemical products", [turn]))
 
 
 if __name__ == "__main__":

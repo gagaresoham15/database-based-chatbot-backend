@@ -30,8 +30,8 @@ class Settings(BaseSettings):
 
     db_pool_size: int = 10
     db_max_overflow: int = 20
-    db_pool_recycle: int = 1800
-    db_query_timeout_seconds: int = 30
+    db_pool_recycle: int = 240
+    db_query_timeout_seconds: int = 12
 
     # LLM Provider settings ("gemini" or "ollama")
     llm_provider: str = "gemini"
@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_chat_model: Optional[str] = None
-    gemini_timeout_seconds: float = 120.0
+    gemini_timeout_seconds: float = 25.0
     gemini_temperature: float = 0.1
 
     # Ollama settings (optional fallback when llm_provider=ollama)
@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     ollama_temperature: float = 0.1
 
     # Pipeline & cache settings
-    max_sql_retries: int = 3
+    max_sql_retries: int = 2
     max_result_rows: int = 100
     sample_rows_per_table: int = 3
     max_schema_chars: int = 65000
@@ -69,7 +69,7 @@ class Settings(BaseSettings):
     bot_developer: str = "Geersoft IT Solution"
 
     # Isolated Chat History MySQL Database settings (separate from production DB)
-    chat_history_db_host: str = "localhost"
+    chat_history_db_host: str = "127.0.0.1"
     chat_history_db_port: int = 3306
     chat_history_db_name: str = "chat_history_db"
     chat_history_db_user: str = "chat_history_user"
@@ -77,7 +77,7 @@ class Settings(BaseSettings):
     chat_history_database_url: Optional[str] = None
     chat_history_db_pool_size: int = 5
     chat_history_db_max_overflow: int = 10
-    chat_history_db_pool_recycle: int = 1800
+    chat_history_db_pool_recycle: int = 300
 
     @property
     def sqlalchemy_database_uri(self) -> str:
