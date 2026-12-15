@@ -355,10 +355,10 @@ class GeminiClient:
             base_url=self.base_url,
             headers=headers,
             timeout=httpx.Timeout(
-                connect=10.0,
+                connect=5.0,
                 read=settings.gemini_timeout_seconds,
-                write=30.0,
-                pool=10.0,
+                write=15.0,
+                pool=5.0,
             ),
         )
 
@@ -567,11 +567,77 @@ class TextToSQLAgent:
             preview_rows.append(compact)
         return json.dumps(preview_rows, ensure_ascii=False)
 
+    @staticmethod
+    def _can_skip_context_resolution(
+        question: str, history: List[ConversationTurn]
+    ) -> bool:
+        """
+        Skip Step A LLM call on first-turn clear database questions (zero prior history),
+        while preserving Step A for greetings, bot-identity questions, pronouns, and follow-ups.
+        """
+        if history:
+            return False
+        low = " ".join(question.lower().strip().split())
+        words = [w.strip("?!.,;:\"'()") for w in low.split()]
+        if len(words) < 4:
+            return False
+        followup_pronouns = {
+            "it",
+            "its",
+            "they",
+            "them",
+            "their",
+            "those",
+            "these",
+            "that",
+            "this",
+            "tyachi",
+            "tyacha",
+            "tyache",
+            "te",
+            "ti",
+            "to",
+            "previous",
+            "above",
+        }
+        if any(w in followup_pronouns for w in words):
+            return False
+        conversational_markers = (
+            "hi ",
+            "hii",
+            "hello",
+            "hey ",
+            "thank",
+            "bye",
+            "good morning",
+            "good evening",
+            "good afternoon",
+            "who are you",
+            "who develop",
+            "who created",
+            "who made",
+            "who built",
+            "koni banav",
+            "your name",
+            "naav kay",
+            "tumhara naam",
+            "what can you do",
+            "how are you",
+        )
+        if any(m in low for m in conversational_markers):
+            return False
+        return True
+
     async def _step_resolve_context(
         self, state: PipelineState, history: List[ConversationTurn]
     ) -> None:
         """Step A: Resolve pronouns/follow-ups against session history and classify intent."""
         state.current_step = PipelineStep.RESOLVE_CONTEXT
+        if self._can_skip_context_resolution(state.original_question, history):
+            state.intent = "database_query"
+            state.resolved_question = state.original_question
+            return
+
         history_text = self._format_history_for_prompt(history)
 
         bot_name = self.settings.bot_name

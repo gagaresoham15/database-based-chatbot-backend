@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Path, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Path, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -174,26 +174,20 @@ async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSON
 @app.post("/chat", response_model=ChatResponse, tags=["Chat"])
 async def chat_endpoint(
     payload: ChatRequest,
+    background_tasks: BackgroundTasks,
     user_id: str = Depends(get_current_user_id),
 ) -> ChatResponse:
     """Run the multi-step agentic Text-to-SQL pipeline for a user question."""
     ctx = get_container()
 
-    # Safely persist user question to isolated local chat_history_db without altering AI flow
+    # Safely persist user question to isolated local chat_history_db in a single transaction
     history_ready = False
     user_msg_id: Optional[str] = None
     try:
-        await ctx.chat_history_service.ensure_conversation(
+        _, u_msg = await ctx.chat_history_service.record_user_turn_fast(
             conversation_id=payload.session_id,
             user_id=user_id,
-            first_question=None,
-        )
-        _, u_msg = await ctx.chat_history_service.append_message(
-            chat_id=payload.session_id,
-            user_id=user_id,
-            role="user",
             content=payload.question,
-            auto_title_from_first_user_msg=False,
         )
         user_msg_id = u_msg.id
         history_ready = True
@@ -226,7 +220,8 @@ async def chat_endpoint(
                 content=state.answer,
                 auto_title_from_first_user_msg=False,
             )
-            await ctx.chat_history_service.auto_generate_title(
+            background_tasks.add_task(
+                ctx.chat_history_service.auto_generate_title,
                 chat_id=payload.session_id,
                 user_id=user_id,
                 question=payload.question,
