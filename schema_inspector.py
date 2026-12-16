@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import re
 from datetime import datetime, timezone
@@ -63,12 +64,28 @@ def _truncate_sample(value: Any, max_len: int = 48) -> str:
     return s
 
 
+def _stem_token(tok: str) -> str:
+    """Lightweight structural singularization without domain hardcoding."""
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith(("ches", "shes", "sses", "xes", "zes")):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
 def _tokenize(text_str: str) -> Set[str]:
-    return {
-        tok
-        for tok in re.findall(r"[a-z0-9]+", text_str.lower())
-        if len(tok) >= 2
-    }
+    # Split camelCase identifiers before lowercasing (e.g., batchProduct -> batch Product)
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text_str or "")
+    tokens: Set[str] = set()
+    for tok in re.findall(r"[a-z0-9]+", spaced.lower()):
+        if len(tok) >= 2:
+            tokens.add(tok)
+            stemmed = _stem_token(tok)
+            if len(stemmed) >= 2:
+                tokens.add(stemmed)
+    return tokens
 
 
 class SchemaInspector:
@@ -233,12 +250,11 @@ class SchemaInspector:
                         )
                         break
 
-        # Sample clean rows for each table
-        table_schemas: List[TableSchema] = []
-        with engine.connect() as conn:
-            for t_name in table_names:
-                row_estimate, t_comment = table_meta_map.get(t_name, (None, None))
-                cols = cols_by_table.get(t_name, [])
+        # Sample clean rows for each table in parallel for fast startup on large schemas (e.g. 80+ tables)
+        def _inspect_one_table(t_name: str) -> TableSchema:
+            row_estimate, t_comment = table_meta_map.get(t_name, (None, None))
+            cols = [c.model_copy() for c in cols_by_table.get(t_name, [])]
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as t_conn:
                 if not cols:
                     # Fallback via SQLAlchemy inspector
                     for c in inspector.get_columns(t_name):
@@ -249,23 +265,31 @@ class SchemaInspector:
                                 nullable=bool(c.get("nullable", True)),
                             )
                         )
-
                 sample_rows, col_samples = self._fetch_clean_samples_sync(
-                    conn, t_name, cols, self.settings.sample_rows_per_table
+                    t_conn, t_name, cols, self.settings.sample_rows_per_table
                 )
-                for col in cols:
-                    col.sample_values = col_samples.get(col.name, [])
+            for col in cols:
+                col.sample_values = col_samples.get(col.name, [])
 
-                table_schemas.append(
-                    TableSchema(
-                        name=t_name,
-                        row_estimate=row_estimate,
-                        comment=t_comment,
-                        columns=cols,
-                        foreign_keys=fks_by_table.get(t_name, []),
-                        sample_rows=sample_rows,
-                    )
-                )
+            return TableSchema(
+                name=t_name,
+                row_estimate=row_estimate,
+                comment=t_comment,
+                columns=cols,
+                foreign_keys=fks_by_table.get(t_name, []),
+                sample_rows=sample_rows,
+            )
+
+        max_workers = min(
+            max(1, self.settings.schema_inspect_workers),
+            max(1, len(table_names)),
+            max(1, self.settings.db_pool_size),
+        )
+        if max_workers > 1 and len(table_names) > 1:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                table_schemas = list(executor.map(_inspect_one_table, table_names))
+        else:
+            table_schemas = [_inspect_one_table(t_name) for t_name in table_names]
 
         cached = CachedSchema(
             database_name=db_name,
@@ -336,9 +360,11 @@ class SchemaInspector:
 
         return clean_rows, col_samples
 
-    async def refresh_schema(self) -> CachedSchema:
+    async def refresh_schema(self, if_missing_only: bool = False) -> CachedSchema:
         """Inspect the live database and update the cached schema."""
         async with self._lock:
+            if if_missing_only and self._cached_schema is not None:
+                return self._cached_schema
             schema = await asyncio.to_thread(self._inspect_sync)
             self._cached_schema = schema
             logger.info(
@@ -395,9 +421,17 @@ class SchemaInspector:
 
         return "\n".join(lines)
 
-    def _format_table_compact(self, table: TableSchema) -> str:
+    def _format_table_compact(self, table: TableSchema, max_cols: Optional[int] = None) -> str:
         """Compact one-line representation of a table for large schemas."""
-        col_names = ", ".join(col.name for col in table.columns)
+        cols = table.columns
+        if max_cols is not None and len(cols) > max_cols:
+            # Prioritize PK and indexed columns first, then remaining columns up to max_cols
+            priority = [c for c in cols if c.is_primary_key or c.is_indexed]
+            others = [c for c in cols if not (c.is_primary_key or c.is_indexed)]
+            kept = (priority + others)[:max_cols]
+            col_names = ", ".join(col.name for col in kept) + f", ... (+{len(cols) - len(kept)})"
+        else:
+            col_names = ", ".join(col.name for col in cols)
         return f"- `{table.name}` ({col_names})"
 
     def format_schema_context(self, schema: CachedSchema) -> str:
@@ -453,10 +487,16 @@ class SchemaInspector:
 
         scored_tables.sort(key=lambda item: item[0], reverse=True)
 
-        # Boost 1-hop FK-linked tables for top matched tables
+        # Boost 1-hop FK-linked tables (both outgoing and incoming FKs) for top matched tables
+        reverse_fks: Dict[str, List[str]] = {t.name: [] for t in schema.tables}
+        for t in schema.tables:
+            for fk in t.foreign_keys:
+                if fk.referred_table in reverse_fks and t.name not in reverse_fks[fk.referred_table]:
+                    reverse_fks[fk.referred_table].append(t.name)
+
         selected_names: List[str] = []
         seen: Set[str] = set()
-        for score, table in scored_tables[:10]:
+        for score, table in scored_tables[:12]:
             if table.name not in seen:
                 selected_names.append(table.name)
                 seen.add(table.name)
@@ -465,6 +505,10 @@ class SchemaInspector:
                     if fk.referred_table in table_map and fk.referred_table not in seen:
                         selected_names.append(fk.referred_table)
                         seen.add(fk.referred_table)
+                for child_table in reverse_fks.get(table.name, []):
+                    if child_table in table_map and child_table not in seen:
+                        selected_names.append(child_table)
+                        seen.add(child_table)
 
         for _, table in scored_tables:
             if table.name not in seen:
@@ -478,6 +522,10 @@ class SchemaInspector:
         )
         catalog_lines = [self._format_table_compact(t) for t in schema.tables]
         catalog_block = header + "\n".join(catalog_lines) + "\n\nDETAILED RELEVANT TABLES:\n"
+        # Ensure at least ~40% of max_chars remains for detailed relevant tables on very large (80+ table) schemas
+        if len(catalog_block) > int(max_chars * 0.6):
+            catalog_lines = [self._format_table_compact(t, max_cols=10) for t in schema.tables]
+            catalog_block = header + "\n".join(catalog_lines) + "\n\nDETAILED RELEVANT TABLES:\n"
 
         remaining_budget = max_chars - len(catalog_block)
         detailed_blocks: List[str] = []

@@ -41,6 +41,7 @@ class ChatHistoryDatabaseManager:
                 {
                     "pool_size": settings.chat_history_db_pool_size,
                     "max_overflow": settings.chat_history_db_max_overflow,
+                    "pool_timeout": settings.db_pool_timeout_seconds,
                     "pool_recycle": settings.chat_history_db_pool_recycle,
                     "connect_args": {
                         "connect_timeout": 10,

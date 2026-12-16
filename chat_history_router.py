@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Requ
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-from error_utils import format_exception_response
+from error_utils import execute_agent_guarded, format_exception_response
 
 logger = logging.getLogger(__name__)
 
@@ -173,9 +173,30 @@ async def post_chat_message(
         )
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Conversation '{chat_id}' not found.")
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="You do not have permission to access this conversation.")
+    except SQLAlchemyError as db_exc:
+        logger.error("Error saving user message to chat_history_db: %s", db_exc)
+        status_code, body = format_exception_response(db_exc)
+        return JSONResponse(status_code=status_code, content=body)  # type: ignore[return-value]
 
     try:
-        state = await ctx.agent.run(session_id=chat_id, question=payload.content)
+        state = await execute_agent_guarded(ctx, session_id=chat_id, question=payload.content)
+    except HTTPException as http_exc:
+        try:
+            await service.delete_message(message_id=user_msg.id, user_id=user_id)
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=http_exc.status_code,
+            content={
+                "error": True,
+                "status_code": http_exc.status_code,
+                "error_type": "server_busy" if http_exc.status_code == 503 else "http_error",
+                "message": str(http_exc.detail),
+                "detail": str(http_exc.detail),
+            },
+        )  # type: ignore[return-value]
     except Exception as exc:
         # Avoid leaving an orphaned unanswered user message when AI/DB fails
         try:
@@ -186,13 +207,18 @@ async def post_chat_message(
         status_code, body = format_exception_response(exc)
         return JSONResponse(status_code=status_code, content=body)  # type: ignore[return-value]
 
-    updated_conv, assistant_msg = await service.append_message(
-        chat_id=chat_id,
-        user_id=user_id,
-        role="assistant",
-        content=state.answer,
-        auto_title_from_first_user_msg=False,
-    )
+    try:
+        updated_conv, assistant_msg = await service.append_message(
+            chat_id=chat_id,
+            user_id=user_id,
+            role="assistant",
+            content=state.answer,
+            auto_title_from_first_user_msg=False,
+        )
+    except SQLAlchemyError as db_exc:
+        logger.error("Error saving assistant message to chat_history_db: %s", db_exc)
+        status_code, body = format_exception_response(db_exc)
+        return JSONResponse(status_code=status_code, content=body)  # type: ignore[return-value]
 
     try:
         titled_conv = await asyncio.wait_for(
@@ -204,7 +230,7 @@ async def post_chat_message(
                 llm_client=getattr(ctx, "llm_client", None),
                 model=ctx.settings.effective_chat_model if hasattr(ctx, "settings") else None,
             ),
-            timeout=6.0,
+            timeout=2.0,
         )
         if titled_conv is not None:
             updated_conv = titled_conv
@@ -252,19 +278,35 @@ async def edit_message(
         return EditMessageResponse(message=edited_msg)
 
     try:
-        state = await ctx.agent.run(session_id=conv_id, question=payload.content)
+        state = await execute_agent_guarded(ctx, session_id=conv_id, question=payload.content)
+    except HTTPException as http_exc:
+        return JSONResponse(
+            status_code=http_exc.status_code,
+            content={
+                "error": True,
+                "status_code": http_exc.status_code,
+                "error_type": "server_busy" if http_exc.status_code == 503 else "http_error",
+                "message": str(http_exc.detail),
+                "detail": str(http_exc.detail),
+            },
+        )  # type: ignore[return-value]
     except Exception as exc:
         logger.error("Error in PATCH /api/messages/%s regeneration: %s", message_id, exc)
         status_code, body = format_exception_response(exc)
         return JSONResponse(status_code=status_code, content=body)  # type: ignore[return-value]
 
-    _, regenerated_msg = await service.append_message(
-        chat_id=conv_id,
-        user_id=user_id,
-        role="assistant",
-        content=state.answer,
-        auto_title_from_first_user_msg=False,
-    )
+    try:
+        _, regenerated_msg = await service.append_message(
+            chat_id=conv_id,
+            user_id=user_id,
+            role="assistant",
+            content=state.answer,
+            auto_title_from_first_user_msg=False,
+        )
+    except SQLAlchemyError as db_exc:
+        logger.error("Error saving regenerated message to chat_history_db: %s", db_exc)
+        status_code, body = format_exception_response(db_exc)
+        return JSONResponse(status_code=status_code, content=body)  # type: ignore[return-value]
 
     return EditMessageResponse(
         message=edited_msg,

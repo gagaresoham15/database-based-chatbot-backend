@@ -485,48 +485,52 @@ class ChatHistoryService:
         Generate a concise, ChatGPT-style conversation title (2-5 words, Title Case)
         when the conversation still has a default/generic placeholder title.
         """
-        current_title = await asyncio.to_thread(
-            self._get_conversation_title_sync, chat_id, user_id
-        )
-        if current_title is None or current_title not in _GENERIC_PLACEHOLDER_TITLES:
+        try:
+            current_title = await asyncio.to_thread(
+                self._get_conversation_title_sync, chat_id, user_id
+            )
+            if current_title is None or current_title not in _GENERIC_PLACEHOLDER_TITLES:
+                return None
+
+            title_candidate = ""
+            if llm_client is not None:
+                try:
+                    prompt = (
+                        "Generate a concise, natural ChatGPT-style conversation title (2 to 5 words, Title Case) "
+                        "summarizing the topic of this exchange.\n"
+                        "Rules:\n"
+                        "- Summarize the intent/topic cleanly (do NOT copy the raw question verbatim if it is casual, "
+                        "misspelled, lowercase, or vague).\n"
+                        "- Never include quotes, question marks, trailing periods, or markdown.\n"
+                        "- If the message is only a greeting or single vague word like 'hi', 'hii', 'hello', 'how', "
+                        "return 'General Greeting'.\n"
+                        "- Match the user's language if non-English, or use clear English Title Case.\n"
+                        "- Output ONLY the short title."
+                    )
+                    raw = await llm_client.chat(
+                        messages=[
+                            {"role": "system", "content": prompt},
+                            {
+                                "role": "user",
+                                "content": f"User: {question[:400]}\nAssistant: {answer[:400]}",
+                            },
+                        ],
+                        model=model,
+                        temperature=0.2,
+                    )
+                    title_candidate = _clean_generated_title(raw)
+                except Exception as exc:
+                    logger.debug("Smart title generation fell back to heuristic: %s", exc)
+
+            if not title_candidate:
+                title_candidate = generate_title_from_question(question)
+
+            return await asyncio.to_thread(
+                self._set_auto_title_sync, chat_id, user_id, title_candidate
+            )
+        except Exception as exc:
+            logger.warning("Background title generation skipped for '%s': %s", chat_id, exc)
             return None
-
-        title_candidate = ""
-        if llm_client is not None:
-            try:
-                prompt = (
-                    "Generate a concise, natural ChatGPT-style conversation title (2 to 5 words, Title Case) "
-                    "summarizing the topic of this exchange.\n"
-                    "Rules:\n"
-                    "- Summarize the intent/topic cleanly (do NOT copy the raw question verbatim if it is casual, "
-                    "misspelled, lowercase, or vague).\n"
-                    "- Never include quotes, question marks, trailing periods, or markdown.\n"
-                    "- If the message is only a greeting or single vague word like 'hi', 'hii', 'hello', 'how', "
-                    "return 'General Greeting'.\n"
-                    "- Match the user's language if non-English, or use clear English Title Case.\n"
-                    "- Output ONLY the short title."
-                )
-                raw = await llm_client.chat(
-                    messages=[
-                        {"role": "system", "content": prompt},
-                        {
-                            "role": "user",
-                            "content": f"User: {question[:400]}\nAssistant: {answer[:400]}",
-                        },
-                    ],
-                    model=model,
-                    temperature=0.2,
-                )
-                title_candidate = _clean_generated_title(raw)
-            except Exception as exc:
-                logger.debug("Smart title generation fell back to heuristic: %s", exc)
-
-        if not title_candidate:
-            title_candidate = generate_title_from_question(question)
-
-        return await asyncio.to_thread(
-            self._set_auto_title_sync, chat_id, user_id, title_candidate
-        )
 
     def _delete_conversation_sync(
         self, chat_id: str, user_id: str

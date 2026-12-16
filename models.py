@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     db_pool_size: int = 10
     db_max_overflow: int = 20
     db_pool_recycle: int = 240
+    db_pool_timeout_seconds: int = 8
     db_query_timeout_seconds: int = 12
 
     # LLM Provider settings ("gemini" or "ollama")
@@ -41,7 +42,10 @@ class Settings(BaseSettings):
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_chat_model: Optional[str] = None
-    gemini_timeout_seconds: float = 25.0
+    gemini_fallback_models: str = "gemini-3.1-flash-lite"
+    gemini_thinking_level: str = "MINIMAL"
+    gemini_max_output_tokens: int = 1024
+    gemini_timeout_seconds: float = 15.0
     gemini_temperature: float = 0.1
 
     # Ollama settings (optional fallback when llm_provider=ollama)
@@ -55,14 +59,20 @@ class Settings(BaseSettings):
     max_sql_retries: int = 2
     max_result_rows: int = 100
     sample_rows_per_table: int = 3
-    max_schema_chars: int = 65000
-    max_history_turns: int = 8
+    max_schema_chars: int = 12000
+    schema_inspect_workers: int = 8
+    max_history_turns: int = 6
     session_db_path: str = "./chat_sessions.db"
+    response_cache_ttl_seconds: int = 60
+    response_cache_max_entries: int = 512
+    enable_fast_synthesis: bool = True
 
-    # Server settings
+    # Server & load-protection settings
     app_host: str = "0.0.0.0"
     app_port: int = 8000
     log_level: str = "INFO"
+    max_concurrent_requests: int = 25
+    request_timeout_seconds: float = 25.0
 
     # Bot identity settings
     bot_name: str = "GeerAI"
