@@ -12,9 +12,9 @@ from datetime import date, datetime, time as dt_time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError, SQLAlchemyError
 
 from models import ConversationTurn, Settings
 
@@ -64,12 +64,15 @@ class DatabaseManager:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        # Keep pool_pre_ping=True and short pool_recycle so remote Hostinger MariaDB
+        # idle SSL/TLS disconnects (2006 / SSLEOFError) are auto-healed before queries run.
         self.engine: Engine = create_engine(
             settings.sqlalchemy_database_uri,
             pool_pre_ping=True,
             pool_size=settings.db_pool_size,
             max_overflow=settings.db_max_overflow,
-            pool_recycle=settings.db_pool_recycle,
+            pool_timeout=settings.db_pool_timeout_seconds,
+            pool_recycle=min(settings.db_pool_recycle, 45),
             connect_args={
                 "connect_timeout": 10,
                 "read_timeout": settings.db_query_timeout_seconds,
@@ -77,6 +80,24 @@ class DatabaseManager:
             },
             future=True,
         )
+
+        @event.listens_for(self.engine, "connect")
+        def _configure_readonly_session(dbapi_connection, _connection_record) -> None:
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("SET SESSION TRANSACTION READ ONLY")
+            except Exception:
+                pass
+            finally:
+                cursor.close()
+
+    def warmup_sync(self) -> None:
+        """Pre-establish a pooled connection so the first user query avoids TCP/TLS cold start."""
+        try:
+            with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                conn.execute(text("SELECT 1"))
+        except Exception as exc:
+            logger.debug("Database pool warmup skipped: %s", exc)
 
     def _check_connection_sync(self) -> Tuple[bool, str, float, Optional[str]]:
         start = time.perf_counter()
@@ -100,23 +121,56 @@ class DatabaseManager:
         self, sql: str, max_rows: Optional[int] = None
     ) -> Tuple[List[Dict[str, Any]], int]:
         limit = max_rows or self.settings.max_result_rows
-        with self.engine.connect() as conn:
-            # Enforce read-only transaction at DB session level where supported.
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            conn = None
             try:
-                conn.execute(text("SET TRANSACTION READ ONLY"))
-            except SQLAlchemyError:
-                pass
-
-            result = conn.execute(text(sql))
-            keys = list(result.keys())
-            rows_raw = result.fetchmany(limit)
-            rows: List[Dict[str, Any]] = []
-            for row in rows_raw:
-                mapping = {keys[i]: row[i] for i in range(len(keys))}
-                rows.append(serialize_row(mapping))
-            # Always roll back read-only transaction cleanly
-            conn.rollback()
-            return rows, len(rows)
+                conn = self.engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+                result = conn.execute(text(sql))
+                keys = list(result.keys())
+                rows_raw = result.fetchmany(limit)
+                rows: List[Dict[str, Any]] = []
+                for row in rows_raw:
+                    mapping = {keys[i]: row[i] for i in range(len(keys))}
+                    rows.append(serialize_row(mapping))
+                return rows, len(rows)
+            except (OperationalError, DisconnectionError, InterfaceError) as exc:
+                last_exc = exc
+                if conn is not None:
+                    try:
+                        conn.invalidate()
+                    except Exception:
+                        pass
+                msg = str(exc).lower()
+                if attempt < 2 and any(
+                    tok in msg
+                    for tok in (
+                        "2006",
+                        "2013",
+                        "gone away",
+                        "lost connection",
+                        "broken pipe",
+                        "ssleoferror",
+                        "eof",
+                        "interfaceerror",
+                    )
+                ):
+                    logger.warning(
+                        "Retrying readonly query after stale/dropped DB connection (attempt %d/3): %s",
+                        attempt + 1,
+                        exc,
+                    )
+                    continue
+                raise
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        if last_exc is not None:
+            raise last_exc
+        return [], 0
 
     async def execute_readonly_query(
         self, sql: str, max_rows: Optional[int] = None
@@ -137,14 +191,17 @@ class SessionStore:
         self._lock = threading.Lock()
         self._init_db()
 
-    def _get_conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+    def _open_conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
     def _init_db(self) -> None:
         with self._lock:
-            with self._get_conn() as conn:
+            conn = self._open_conn()
+            try:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute(
                     """
@@ -168,10 +225,13 @@ class SessionStore:
                     """
                 )
                 conn.commit()
+            finally:
+                conn.close()
 
     def _add_turn_sync(self, turn: ConversationTurn) -> None:
         with self._lock:
-            with self._get_conn() as conn:
+            conn = self._open_conn()
+            try:
                 conn.execute(
                     """
                     INSERT INTO conversation_turns (
@@ -191,6 +251,8 @@ class SessionStore:
                     ),
                 )
                 conn.commit()
+            finally:
+                conn.close()
 
     async def add_turn(self, turn: ConversationTurn) -> None:
         """Persist a completed conversation turn."""
@@ -200,7 +262,8 @@ class SessionStore:
         self, session_id: str, limit: int
     ) -> List[ConversationTurn]:
         with self._lock:
-            with self._get_conn() as conn:
+            conn = self._open_conn()
+            try:
                 rows = conn.execute(
                     """
                     SELECT session_id, question, resolved_question, generated_sql,
@@ -212,6 +275,8 @@ class SessionStore:
                     """,
                     (session_id, limit),
                 ).fetchall()
+            finally:
+                conn.close()
 
         turns: List[ConversationTurn] = []
         for row in reversed(rows):
@@ -242,14 +307,21 @@ class SessionStore:
 
     def _clear_session_sync(self, session_id: str) -> int:
         with self._lock:
-            with self._get_conn() as conn:
+            conn = self._open_conn()
+            try:
                 cursor = conn.execute(
                     "DELETE FROM conversation_turns WHERE session_id = ?",
                     (session_id,),
                 )
                 conn.commit()
                 return cursor.rowcount
+            finally:
+                conn.close()
 
     async def clear_session(self, session_id: str) -> int:
         """Delete all stored turns for a session and return the count deleted."""
         return await asyncio.to_thread(self._clear_session_sync, session_id)
+
+    def close(self) -> None:
+        """No-op compatibility hook since connections are closed cleanly per operation."""
+        return None

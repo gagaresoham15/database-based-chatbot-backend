@@ -445,6 +445,231 @@ class TestAgenticPipelineAndAPI(unittest.TestCase):
         )
         self.assertFalse(TextToSQLAgent._can_skip_context_resolution("Show top 5 chemical products", [turn]))
 
+    def test_large_80_table_schema_pruning(self) -> None:
+        tables = []
+        for i in range(80):
+            cols = [
+                ColumnSchema(name="id", data_type="int(11)", is_primary_key=True),
+                ColumnSchema(name=f"col_a_{i}", data_type="varchar(100)", is_indexed=True, sample_values=[f"val_{i}"]),
+                ColumnSchema(name=f"col_b_{i}", data_type="varchar(100)"),
+                ColumnSchema(name=f"col_c_{i}", data_type="text"),
+                ColumnSchema(name=f"col_d_{i}", data_type="decimal(10,2)"),
+            ]
+            fks = (
+                [
+                    ForeignKeySchema(
+                        constrained_columns=["id"],
+                        referred_table="entity_table_77",
+                        referred_columns=["id"],
+                        inferred=True,
+                    )
+                ]
+                if i == 78
+                else []
+            )
+            name = "entity_table_77" if i == 77 else f"domain_table_{i}"
+            tables.append(
+                TableSchema(
+                    name=name,
+                    row_estimate=500 + i,
+                    columns=cols,
+                    foreign_keys=fks,
+                )
+            )
+
+        cfg = Settings(max_schema_chars=12000)
+        inspector = SchemaInspector(MagicMock(), cfg)
+        cached = CachedSchema(
+            database_name="large_prod_db",
+            db_version="10.11.6-MariaDB",
+            refreshed_at=datetime.now(timezone.utc),
+            table_count=len(tables),
+            tables=tables,
+            full_context_text="",
+        )
+        cached.full_context_text = inspector.format_schema_context(cached)
+        inspector._cached_schema = cached
+
+        ctx = inspector.get_schema_context(question="Show col_a_77 from entity_table_77")
+        self.assertIn("ALL TABLES OVERVIEW", ctx)
+        self.assertIn("TABLE `entity_table_77`", ctx)
+        self.assertIn("TABLE `domain_table_78`", ctx)
+        self.assertLessEqual(len(ctx), 12000)
+
+    def test_fast_conversational_and_response_cache(self) -> None:
+        fd, path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        try:
+            cfg = Settings(session_db_path=path, response_cache_ttl_seconds=60, enable_fast_synthesis=True)
+            store = SessionStore(path)
+
+            db_manager = MagicMock()
+            db_manager.execute_readonly_query = AsyncMock(
+                return_value=([{"total_rows": 42}], 1)
+            )
+            inspector = MagicMock()
+            inspector.cached_schema = CachedSchema(
+                database_name="db",
+                db_version="10.11.6-MariaDB",
+                refreshed_at=datetime.now(timezone.utc),
+                table_count=1,
+                tables=[],
+                full_context_text="TABLE `items` (id)",
+            )
+            inspector.get_schema_context = MagicMock(return_value="TABLE `items` (id)")
+
+            llm = MagicMock()
+            llm.chat = AsyncMock(return_value="SELECT COUNT(*) AS total_rows FROM `items`")
+
+            agent = TextToSQLAgent(db_manager, inspector, store, llm, cfg)
+
+            async def run_checks() -> None:
+                # 1. Pure greeting & developer identity skip LLM completely
+                g1 = await agent.run("s-fast", "hii")
+                self.assertIn(cfg.bot_name, g1.answer)
+                g2 = await agent.run("s-fast", "tula koni banavale ahe?")
+                self.assertIn(cfg.bot_developer, g2.answer)
+                self.assertEqual(llm.chat.call_count, 0)
+
+                # 2. First standalone DB query runs SQL gen + DB exec, skips Step E via fast synthesis
+                r1 = await agent.run("s-fast", "How many items exist in database?")
+                self.assertEqual(r1.record_count, 1)
+                self.assertIn("42", r1.answer)
+                self.assertEqual(llm.chat.call_count, 1)
+                self.assertEqual(db_manager.execute_readonly_query.call_count, 1)
+
+                # 3. Repeated identical question hits in-memory cache with 0 extra LLM/DB calls
+                r2 = await agent.run("s-other", "How many items exist in database?")
+                self.assertIn("42", r2.answer)
+                self.assertEqual(r2.session_id, "s-other")
+                self.assertEqual(llm.chat.call_count, 1)
+                self.assertEqual(db_manager.execute_readonly_query.call_count, 1)
+
+            asyncio.run(run_checks())
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
+    def test_gemini_503_fallback(self) -> None:
+        import httpx
+
+        cfg = Settings(
+            gemini_api_key="test-key",
+            gemini_model="gemini-3.5-flash-lite",
+            gemini_fallback_models="gemini-3.1-flash-lite",
+        )
+        client = GeminiClient(cfg)
+
+        req_primary = httpx.Request("POST", "https://example.com/models/gemini-3.5-flash-lite:generateContent")
+        resp_503 = httpx.Response(503, json={"error": {"message": "high demand"}}, request=req_primary)
+
+        req_fb = httpx.Request("POST", "https://example.com/models/gemini-3.1-flash-lite:generateContent")
+        resp_200 = httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "SELECT 1"}]}}]},
+            request=req_fb,
+        )
+
+        client._client.post = AsyncMock(side_effect=[resp_503, resp_200])
+
+        async def run_fb() -> None:
+            out = await client.chat([{"role": "user", "content": "test"}])
+            self.assertEqual(out, "SELECT 1")
+            await client.close()
+
+        asyncio.run(run_fb())
+
+    def test_db_execute_recovers_from_ssl_eof_disconnect(self) -> None:
+        from sqlalchemy.exc import OperationalError
+        from database import DatabaseManager
+
+        mgr = DatabaseManager(Settings())
+        bad_conn = MagicMock()
+        bad_conn.execution_options.return_value = bad_conn
+        bad_conn.execute.side_effect = OperationalError(
+            "SELECT 1", {}, Exception("(2006, \"MySQL server has gone away (SSLEOFError(8, 'EOF'))\")")
+        )
+
+        good_res = MagicMock()
+        good_res.keys.return_value = ["cnt"]
+        good_res.fetchmany.return_value = [(19,)]
+        good_conn = MagicMock()
+        good_conn.execution_options.return_value = good_conn
+        good_conn.execute.return_value = good_res
+
+        mgr.engine = MagicMock()
+        mgr.engine.connect.side_effect = [bad_conn, good_conn]
+
+        rows, count = mgr._execute_readonly_sync("SELECT COUNT(*) AS cnt FROM t")
+        self.assertEqual(count, 1)
+        self.assertEqual(rows, [{"cnt": 19}])
+        bad_conn.invalidate.assert_called_once()
+        bad_conn.close.assert_called_once()
+        good_conn.close.assert_called_once()
+
+    def test_production_error_handling_and_load_protection(self) -> None:
+        from sqlalchemy.exc import OperationalError, TimeoutError as SATimeoutError
+        from error_utils import format_exception_response, sanitize_db_error_message
+        import main
+
+        # 1. Database pool / traffic errors map cleanly without leaking internals
+        self.assertIn("high traffic", sanitize_db_error_message(Exception("(1203, 'max_user_connections exceeded')")))
+        self.assertIn("high load", sanitize_db_error_message(SATimeoutError("QueuePool limit reached")))
+        self.assertIn("interrupted", sanitize_db_error_message(Exception("(2006, 'MySQL server has gone away (SSLEOFError)')")))
+
+        code_to, body_to = format_exception_response(asyncio.TimeoutError())
+        self.assertEqual(code_to, 504)
+        self.assertEqual(body_to["error_type"], "request_timeout")
+
+        code_perm, body_perm = format_exception_response(PermissionError("denied"))
+        self.assertEqual(code_perm, 403)
+        self.assertEqual(body_perm["error_type"], "forbidden")
+
+        code_blk, body_blk = format_exception_response(RuntimeError("Gemini blocked request: SAFETY"))
+        self.assertEqual(code_blk, 422)
+        self.assertEqual(body_blk["error_type"], "llm_content_blocked")
+
+        # 2. Request timeout ceiling + overloaded semaphore return clean 504 / 503 JSON on /chat
+        with patch("main.AppContainer") as MockContainer:
+            inst = MockContainer.return_value
+            inst.settings = Settings(request_timeout_seconds=0.05)
+            inst.schema_inspector.cached_schema = CachedSchema(
+                database_name="db",
+                db_version="10.11.6-MariaDB",
+                refreshed_at=datetime.now(timezone.utc),
+                table_count=1,
+                tables=[],
+                full_context_text="TABLE `t` (id)",
+            )
+            inst.schema_inspector.refresh_schema = AsyncMock(return_value=inst.schema_inspector.cached_schema)
+            inst.db_manager.dispose = MagicMock()
+            inst.llm_client.close = AsyncMock()
+            inst.chat_history_db.run_migrations = MagicMock()
+            inst.chat_history_db.dispose = MagicMock()
+            inst.chat_history_service.record_user_turn_fast = AsyncMock(
+                return_value=(MagicMock(), MagicMock(id="u1"))
+            )
+            inst.chat_history_service.delete_message = AsyncMock()
+
+            async def slow_agent(*_args, **_kwargs):
+                await asyncio.sleep(0.3)
+                return MagicMock()
+
+            inst.agent.run = AsyncMock(side_effect=slow_agent)
+            inst.request_semaphore = asyncio.Semaphore(1)
+
+            with TestClient(main.app, raise_server_exceptions=False) as client:
+                r504 = client.post("/chat", json={"session_id": "s1", "question": "slow query"})
+                self.assertEqual(r504.status_code, 504)
+                self.assertEqual(r504.json()["error_type"], "request_timeout")
+
+                # Exhaust semaphore with an acquired slot -> verify clean 503 server_busy
+                sem = asyncio.Semaphore(0)
+                inst.request_semaphore = sem
+                r503 = client.post("/chat", json={"session_id": "s1", "question": "busy query"})
+                self.assertEqual(r503.status_code, 503)
+                self.assertEqual(r503.json()["error_type"], "server_busy")
+
 
 if __name__ == "__main__":
     unittest.main()

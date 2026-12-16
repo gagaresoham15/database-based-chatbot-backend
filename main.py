@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -19,7 +20,7 @@ from chat_history_db import ChatHistoryDatabaseManager
 from chat_history_router import get_current_user_id, router as chat_history_router
 from chat_history_service import ChatHistoryService
 from database import DatabaseManager, SessionStore
-from error_utils import format_exception_response, sanitize_db_error_message
+from error_utils import execute_agent_guarded, format_exception_response, sanitize_db_error_message
 from llm_agent import TextToSQLAgent, create_llm_client
 from models import (
     ChatRequest,
@@ -62,6 +63,7 @@ class AppContainer:
         # Isolated local chat_history_db engine & service (strictly separate from production DB)
         self.chat_history_db = ChatHistoryDatabaseManager(cfg)
         self.chat_history_service = ChatHistoryService(self.chat_history_db)
+        self.request_semaphore = asyncio.Semaphore(max(1, cfg.max_concurrent_requests))
 
 
 container: Optional[AppContainer] = None
@@ -80,21 +82,41 @@ async def lifespan(app: FastAPI):
     container = AppContainer(settings)
     app.state.container = container
 
-    try:
-        await container.schema_inspector.refresh_schema()
-    except Exception as exc:
-        logger.warning(
-            "Startup schema introspection failed (API will still start; call POST /refresh-schema once DB is ready): %s",
-            exc,
-        )
+    async def _startup_schema() -> None:
+        try:
+            await container.schema_inspector.refresh_schema()
+        except Exception as exc:
+            logger.warning(
+                "Startup schema introspection failed (API will still start; call POST /refresh-schema once DB is ready): %s",
+                exc,
+            )
 
-    try:
-        await asyncio.to_thread(container.chat_history_db.run_migrations)
-    except Exception as exc:
-        logger.warning(
-            "Local chat_history_db migration check failed (existing chatbot remains operational): %s",
-            exc,
-        )
+    async def _startup_migrations() -> None:
+        try:
+            await asyncio.to_thread(container.chat_history_db.run_migrations)
+        except Exception as exc:
+            logger.warning(
+                "Local chat_history_db migration check failed (existing chatbot remains operational): %s",
+                exc,
+            )
+
+    async def _startup_warmup() -> None:
+        try:
+            warmup_db = getattr(container.db_manager, "warmup_sync", None)
+            if callable(warmup_db):
+                await asyncio.to_thread(warmup_db)
+        except Exception as exc:
+            logger.debug("DB warmup skipped: %s", exc)
+        try:
+            warmup_llm = getattr(container.llm_client, "warmup", None)
+            if callable(warmup_llm):
+                maybe_coro = warmup_llm()
+                if inspect.isawaitable(maybe_coro):
+                    await maybe_coro
+        except Exception as exc:
+            logger.debug("LLM warmup skipped: %s", exc)
+
+    await asyncio.gather(_startup_schema(), _startup_migrations(), _startup_warmup())
 
     yield
 
@@ -102,6 +124,8 @@ async def lifespan(app: FastAPI):
     await container.llm_client.close()
     container.db_manager.dispose()
     container.chat_history_db.dispose()
+    if hasattr(container.session_store, "close"):
+        container.session_store.close()
     app.state.container = None
     container = None
 
@@ -195,10 +219,29 @@ async def chat_endpoint(
         logger.warning("Chat history user-message persistence skipped: %s", hist_exc)
 
     try:
-        state = await ctx.agent.run(
+        state = await execute_agent_guarded(
+            ctx,
             session_id=payload.session_id,
             question=payload.question,
         )
+    except HTTPException as http_exc:
+        if history_ready and user_msg_id:
+            try:
+                await ctx.chat_history_service.delete_message(
+                    message_id=user_msg_id, user_id=user_id
+                )
+            except Exception:
+                pass
+        return JSONResponse(
+            status_code=http_exc.status_code,
+            content={
+                "error": True,
+                "status_code": http_exc.status_code,
+                "error_type": "server_busy" if http_exc.status_code == 503 else "http_error",
+                "message": str(http_exc.detail),
+                "detail": str(http_exc.detail),
+            },
+        )  # type: ignore[return-value]
     except Exception as exc:
         if history_ready and user_msg_id:
             try:
@@ -248,6 +291,8 @@ async def refresh_schema_endpoint() -> RefreshSchemaResponse:
     ctx = get_container()
     try:
         schema = await ctx.schema_inspector.refresh_schema()
+        if hasattr(ctx.agent, "clear_cache"):
+            ctx.agent.clear_cache()
     except Exception as exc:
         logger.error("Schema refresh failed: %s", exc)
         raise HTTPException(
@@ -324,8 +369,20 @@ async def health_endpoint() -> HealthResponse:
     """Check MariaDB/MySQL connectivity, LLM API reachability, and schema cache readiness."""
     ctx = get_container()
 
-    db_ok, db_version, db_latency, db_err = await ctx.db_manager.test_connection()
-    llm_ok, llm_latency, llm_meta, llm_err = await ctx.llm_client.check_health()
+    db_res, llm_res = await asyncio.gather(
+        ctx.db_manager.test_connection(),
+        ctx.llm_client.check_health(),
+        return_exceptions=True,
+    )
+    if isinstance(db_res, Exception):
+        db_ok, db_version, db_latency, db_err = False, "Unavailable", 0.0, sanitize_db_error_message(db_res)
+    else:
+        db_ok, db_version, db_latency, db_err = db_res
+
+    if isinstance(llm_res, Exception):
+        llm_ok, llm_latency, llm_meta, llm_err = False, 0.0, {"model_available": False}, "LLM health check failed."
+    else:
+        llm_ok, llm_latency, llm_meta, llm_err = llm_res
 
     cached = ctx.schema_inspector.cached_schema
     cache_ok = cached is not None
